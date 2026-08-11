@@ -1,8 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import './App.css';
 
-const API = 'http://localhost:8000';
-const WS  = 'ws://localhost:8000/ws';
+const API = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+const WS  = API.replace(/^http/, 'ws') + '/ws';
+
+
 
 // ─── Tiny helpers ────────────────────────────────
 const fmt = (ts) => new Date(ts * 1000).toTimeString().slice(0, 8);
