@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Simulation Test</title>
+    <style>
+        body { background: #0B0E1A; color: white; }
+        canvas { border: 1px solid #333; margin-top: 20px; }
+        button { background: #3FC1C9; border: none; padding: 10px; cursor: pointer; font-family: monospace; }
+    </style>
+</head>
+<body>
+    <h1>Simulation Core Test</h1>
+    <button onclick="start()">Start</button>
+    <button onclick="spawn()">Spawn Agents</button>
+    <button onclick="stop()">Stop</button>
+    <br>
+    <canvas id="simCanvas" width="1000" height="600"></canvas>
+    <script>
+        let ws;
+        let layout;
+        const cellSize = 10;
+        
+        async function load() {
+            let res = await fetch('http://localhost:8000/api/layout/kumbh');
+            layout = await res.json();
+            drawLayout();
+            
+            ws = new WebSocket('ws://localhost:8000/ws');
+            ws.onmessage = (e) => {
+                let state = JSON.parse(e.data);
+                drawState(state);
+            };
+        }
+        
+        function start() { fetch('http://localhost:8000/api/simulation/start', {method: 'POST'}); }
+        function stop() { fetch('http://localhost:8000/api/simulation/stop', {method: 'POST'}); }
+        function spawn() { fetch('http://localhost:8000/api/simulation/spawn?count=20', {method: 'POST'}); }
+        
+        const canvas = document.getElementById('simCanvas');
+        const ctx = canvas.getContext('2d');
+        
+        function drawLayout() {
+            ctx.fillStyle = '#0B0E1A';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            
+            if (!layout) return;
+            
+            // Draw obstacles
+            ctx.fillStyle = '#333';
+            for (let y = 0; y < layout.height; y++) {
+                for (let x = 0; x < layout.width; x++) {
+                    if (layout.obstacles[y][x] === 1) {
+                        ctx.fillRect(x * cellSize, y * cellSize, cellSize, cellSize);
+                    }
+                }
+            }
+        }
+        
+        function drawState(state) {
+            drawLayout();
+            
+            // Draw agents
+            ctx.fillStyle = '#3FC1C9';
+            for (let a of state.agents) {
+                ctx.beginPath();
+                ctx.arc(a.x * cellSize + cellSize/2, a.y * cellSize + cellSize/2, 3, 0, Math.PI * 2);
+                ctx.fill();
+            }
+            
+            // Draw bottlenecks
+            ctx.fillStyle = 'rgba(209, 73, 91, 0.5)';
+            for (let b of state.bottlenecks) {
+                ctx.beginPath();
+                ctx.arc(b.x * cellSize + cellSize/2, b.y * cellSize + cellSize/2, 20, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+        
+        load();
+    </script>
+</body>
+</html>

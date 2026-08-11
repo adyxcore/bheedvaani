@@ -1,0 +1,3 @@
+/* Only reset styles here; all design is in App.css */
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; padding: 0; }
