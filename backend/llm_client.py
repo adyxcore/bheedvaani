@@ -22,7 +22,7 @@ def _call_groq(system_prompt: str, user_prompt: str, fallback: str) -> str:
             {"role": "user", "content": user_prompt}
         ],
         "temperature": 0.3,
-        "max_tokens": 60
+        "max_tokens": 70
     }
     
     try:
@@ -37,26 +37,39 @@ def _call_groq(system_prompt: str, user_prompt: str, fallback: str) -> str:
         return fallback
 
 
-def generate_dispatch(bottleneck_zone: str, severity: float, compliance_trend: str = "Unknown") -> str:
+def generate_dispatch(bottleneck_zone: str, severity: float, 
+                      recommended_gate: str = None, gate_density_pct: int = None,
+                      compliance_trend: str = "Unknown") -> str:
     """
     Confirmed-bottleneck dispatch — density has already crossed the critical threshold.
-    Tone: Direct, factual, immediate action required.
+    Includes specific gate recommendation with current density.
     """
+    gate_info = ""
+    if recommended_gate:
+        pct_str = f", currently at {gate_density_pct}% capacity" if gate_density_pct is not None else ""
+        gate_info = f"Recommended alternate: {recommended_gate}{pct_str}."
+
     fallback = (
         f"Zone {bottleneck_zone}: Density critical (severity {severity:.1f}). "
+        f"Redirect to {recommended_gate}{f' — currently at {gate_density_pct}% capacity' if gate_density_pct is not None else ''}. "
         f"Reroute incoming flow immediately."
+    ) if recommended_gate else (
+        f"Zone {bottleneck_zone}: Density critical (severity {severity:.1f}). Reroute incoming flow immediately."
     )
+
     system_prompt = (
         "You are a public safety automated dispatch system for a massive crowd event.\n"
         "Generate a short, plain-language radio instruction (1-2 sentences) for ground staff.\n"
-        "Tone: Direct, factual, calm. No exclamation points. No marketing language."
+        "Tone: Direct, factual, calm. No exclamation points. No marketing language.\n"
+        "Always name the specific recommended gate in your instruction."
     )
     user_prompt = (
         "CONFIRMED BOTTLENECK — density threshold exceeded.\n"
         f"Zone: {bottleneck_zone}\n"
         f"Severity: {severity:.1f}\n"
+        f"{gate_info}\n"
         f"Compliance trend: {compliance_trend}\n"
-        "Generate an immediate dispatch instruction."
+        "Generate an immediate dispatch instruction naming the specific gate to redirect to."
     )
     return _call_groq(system_prompt, user_prompt, fallback)
 
@@ -65,11 +78,13 @@ def generate_predictive_dispatch(
     zone: str,
     current_density: float,
     ticks_until: float,
-    confidence: str
+    confidence: str,
+    recommended_gate: str = None,
+    gate_density_pct: int = None
 ) -> str:
     """
     Predictive dispatch — density is RISING but not yet critical.
-    Tone: Preemptive warning. Recommend early action. Clearly marked as a projection.
+    Includes specific gate recommendation.
     """
     urgency_str = (
         "in under 15 ticks" if ticks_until < 15 else
@@ -77,17 +92,27 @@ def generate_predictive_dispatch(
         "within the next 50 ticks"
     )
     conf_str = confidence.capitalize()
+
+    gate_info = ""
+    if recommended_gate:
+        pct_str = f" (currently at {gate_density_pct}% capacity)" if gate_density_pct is not None else ""
+        gate_info = f"Recommended alternate: {recommended_gate}{pct_str}."
+
     fallback = (
+        f"Zone {zone}: Density rising at {current_density:.2f} — "
+        f"projected critical {urgency_str}. "
+        f"Redirect to {recommended_gate}{f' — currently at {gate_density_pct}% capacity' if gate_density_pct is not None else ''} now ({conf_str} confidence)."
+    ) if recommended_gate else (
         f"Zone {zone}: Density rising, currently at {current_density:.2f} — "
         f"projected critical {urgency_str}. "
         f"Recommend early reroute now ({conf_str} confidence)."
     )
-    
+
     system_prompt = (
         "You are a public safety automated dispatch system for a massive crowd event.\n"
         "Generate a short, plain-language preemptive warning (1-2 sentences) for ground staff.\n"
         "Tone: Calm, advisory, factual. This is an early warning, not an active crisis.\n"
-        "Do NOT say the zone is already critical. Do NOT use exclamation points."
+        "Do NOT say the zone is already critical. Always name the specific recommended gate."
     )
     user_prompt = (
         "PROJECTED BOTTLENECK — not yet critical, but trending there.\n"
@@ -95,6 +120,7 @@ def generate_predictive_dispatch(
         f"Current density: {current_density:.2f} (threshold is 0.6)\n"
         f"Projected critical: {urgency_str}\n"
         f"Confidence: {conf_str}\n"
-        "Generate a preemptive advisory dispatch."
+        f"{gate_info}\n"
+        "Generate a preemptive advisory dispatch naming the specific gate to redirect to."
     )
     return _call_groq(system_prompt, user_prompt, fallback)

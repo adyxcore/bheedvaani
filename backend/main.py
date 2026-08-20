@@ -164,15 +164,19 @@ async def start_comparison(crowd_size: int = 300, curve: str = "surge"):
     is_running = True
 
     # Engine A = ideal (100% compliance)
+    # Routes crowd to the ALTERNATE exit from the start — AI rerouting works perfectly, no jam
     engine = create_kumbh_preset()
     entry_gates = [k for k, v in engine.gates.items() if v['type'] == 'entry']
     exit_gates  = [k for k, v in engine.gates.items() if v['type'] == 'exit']
-    engine.schedule_arrival_curve(crowd_size, curve, entry_gates[0], exit_gates[0])
+    ideal_target = exit_gates[-1]   # alternate exit — the AI has pre-distributed the crowd
+    engine.schedule_arrival_curve(crowd_size, curve, entry_gates[0], ideal_target)
     engine.current_compliance = 100
 
     # Engine B = realistic (30% compliance)
+    # Routes everyone to the primary exit — most people ignore rerouting, jam forms
     engine_b = create_kumbh_preset()
-    engine_b.schedule_arrival_curve(crowd_size, curve, entry_gates[0], exit_gates[0])
+    realistic_target = exit_gates[0]   # primary exit — overcrowded, bottleneck guaranteed
+    engine_b.schedule_arrival_curve(crowd_size, curve, entry_gates[0], realistic_target)
     engine_b.current_compliance = 30
 
     return {"status": "comparison started"}
@@ -215,9 +219,12 @@ async def simulation_loop():
 
             # Auto-escalation dispatch
             now = time.time()
+            # Enforce a global 4-second delay between ANY dispatch messages so the UI is readable
+            can_dispatch_globally = (now - last_dispatch_time.get('global', 0) > 4)
+
             for esc in escalations:
                 zone = esc['zone']
-                if now - last_dispatch_time.get(zone + '_esc', 0) > 15:
+                if can_dispatch_globally and now - last_dispatch_time.get(zone + '_esc', 0) > 15:
                     state_slim['dispatch'] = {
                         'zone': zone,
                         'text': esc['message'],
@@ -226,13 +233,18 @@ async def simulation_loop():
                         'type': 'escalation'
                     }
                     last_dispatch_time[zone + '_esc'] = now
+                    last_dispatch_time['global'] = now
+                    can_dispatch_globally = False
 
             # Normal bottleneck dispatch (HF API)
-            if not escalations:
+            if not escalations and can_dispatch_globally:
                 for b in state_slim.get('bottlenecks', []):
                     zone = b['id']
                     if now - last_dispatch_time.get(zone, 0) > 12:
-                        text = generate_dispatch(zone, b['severity'])
+                        suggested = b.get('suggested_route', {})
+                        rec_gate = suggested.get('label') if suggested else None
+                        rec_density = suggested.get('density_pct') if suggested else None
+                        text = generate_dispatch(zone, b['severity'], recommended_gate=rec_gate, gate_density_pct=rec_density)
                         state_slim['dispatch'] = {
                             'zone': zone,
                             'text': text,
@@ -241,19 +253,26 @@ async def simulation_loop():
                             'type': 'hf'
                         }
                         last_dispatch_time[zone] = now
+                        last_dispatch_time['global'] = now
+                        can_dispatch_globally = False
                         break
 
                 # Predictive dispatch — only fires if no confirmed bottleneck dispatch this tick
-                if 'dispatch' not in state_slim:
+                if 'dispatch' not in state_slim and can_dispatch_globally:
                     for p in state_slim.get('predicted_bottlenecks', []):
                         zone = p['id']
                         cooldown_key = zone + '_pred'
                         if now - last_dispatch_time.get(cooldown_key, 0) > 15:
+                            suggested = p.get('suggested_route', {})
+                            rec_gate = suggested.get('label') if suggested else None
+                            rec_density = suggested.get('density_pct') if suggested else None
                             text = generate_predictive_dispatch(
                                 zone,
                                 p['current_density'],
                                 p['ticks_until'],
-                                p['confidence']
+                                p['confidence'],
+                                recommended_gate=rec_gate,
+                                gate_density_pct=rec_density
                             )
                             state_slim['dispatch'] = {
                                 'zone': zone,
@@ -263,8 +282,10 @@ async def simulation_loop():
                                 'type': 'predicted',
                                 'ticks_until': p['ticks_until'],
                                 'confidence': p['confidence'],
+                                'suggested_route': p.get('suggested_route')
                             }
                             last_dispatch_time[cooldown_key] = now
+                            last_dispatch_time['global'] = now
                             break
 
             await manager.broadcast(json.dumps(state_slim))

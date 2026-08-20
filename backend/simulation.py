@@ -12,6 +12,7 @@ class Agent:
         self.target_exit_id = target_exit_id
         self.is_compliant = True
         self.original_target = target_exit_id
+        self.dynamic_routing = False
 
 class SimulationEngine:
     def __init__(self, width=60, height=40):
@@ -97,6 +98,19 @@ class SimulationEngine:
         self.crowd_size = total_crowd
         self.arrival_queue = []
 
+        if curve_type == 'waves':
+            wave_count = 3
+            per_wave = total_crowd // wave_count
+            interval_between_waves = 50
+            t = self.tick_count
+            spawned = 0
+            for i in range(wave_count):
+                this_wave = per_wave if i < wave_count - 1 else total_crowd - spawned
+                self.arrival_queue.append((t, this_wave, entry_gate_id, target_exit_id))
+                spawned += this_wave
+                t += interval_between_waves
+            return
+
         if curve_type == 'slow':
             ticks = 300
             batch = max(1, total_crowd // ticks)
@@ -132,10 +146,12 @@ class SimulationEngine:
         self.current_compliance = compliance_percent
         for agent in self.agents:
             if random.random() < (compliance_percent / 100.0):
-                agent.target_exit_id = new_target_exit_id
+                agent.dynamic_routing = True
                 agent.is_compliant = True
             else:
+                agent.dynamic_routing = False
                 agent.is_compliant = False
+                agent.target_exit_id = agent.original_target
 
     def _auto_escalate(self):
         """
@@ -161,26 +177,28 @@ class SimulationEngine:
 
             if duration > 80 and prev_level < 2:
                 self.escalation_level[zone] = 2
-                # Force 90% of agents to alt exits
-                alt_exit = exit_gates[-1]
+                # Use engine's compliance rate if set (e.g. for comparison mode), otherwise default 90%
+                compliance_prob = (self.current_compliance / 100.0) if getattr(self, 'current_compliance', None) is not None else 0.9
+                
                 for agent in self.agents:
-                    if random.random() < 0.9:
-                        agent.target_exit_id = alt_exit
+                    if random.random() < compliance_prob:
+                        agent.dynamic_routing = True
                 escalation_events.append({
                     'zone': zone,
                     'level': 2,
-                    'message': f'Zone {zone}: Congestion critical for {duration} ticks. Forced reroute — 90% of agents redirected to alternate exit. Immediate ground action required.'
+                    'message': f'Zone {zone}: Congestion critical for {duration} ticks. Forced reroute — {int(compliance_prob*100)}% of agents redirected to alternate exit. Immediate ground action required.'
                 })
             elif duration > 40 and prev_level < 1:
                 self.escalation_level[zone] = 1
-                alt_exit = exit_gates[-1]
+                compliance_prob = (self.current_compliance / 100.0) if getattr(self, 'current_compliance', None) is not None else 0.6
+                
                 for agent in self.agents:
-                    if random.random() < 0.6:
-                        agent.target_exit_id = alt_exit
+                    if random.random() < compliance_prob:
+                        agent.dynamic_routing = True
                 escalation_events.append({
                     'zone': zone,
                     'level': 1,
-                    'message': f'Zone {zone}: Congestion persists at {duration} ticks. Escalating reroute — 60% of agents redirected. Deploy staff to alternate exit now.'
+                    'message': f'Zone {zone}: Congestion persists at {duration} ticks. Escalating reroute — {int(compliance_prob*100)}% of agents redirected. Deploy staff to alternate exit now.'
                 })
 
         return escalation_events
@@ -197,6 +215,41 @@ class SimulationEngine:
             else:
                 pending.append(item)
         self.arrival_queue = pending
+
+        # Periodically re-evaluate target for dynamically routed agents
+        if self.tick_count % 5 == 0:
+            exit_gates = [k for k, v in self.gates.items() if v['type'] == 'exit']
+            if len(exit_gates) > 1:
+                # Precompute how many agents are targeting each gate to balance load
+                target_counts = {exit_id: 0 for exit_id in exit_gates}
+                for a in self.agents:
+                    if a.target_exit_id in target_counts:
+                        target_counts[a.target_exit_id] += 1
+
+                for agent in self.agents:
+                    if getattr(agent, 'dynamic_routing', False):
+                        best_exit = None
+                        best_cost = float('inf')
+                        for exit_id in exit_gates:
+                            df = self.distance_fields.get(exit_id)
+                            if df is None: continue
+                            base_dist = df[agent.y, agent.x]
+                            if base_dist == float('inf'): continue
+                            
+                            # Combine BFS distance + penalty for how heavily targeted this gate is.
+                            # This causes agents to naturally flow into under-utilized exits.
+                            cost = base_dist + (target_counts[exit_id] * 0.2)
+                            
+                            if cost < best_cost:
+                                best_cost = cost
+                                best_exit = exit_id
+                                
+                        if best_exit:
+                            # Update target counts so the next agent evaluates the new balance
+                            if agent.target_exit_id in target_counts:
+                                target_counts[agent.target_exit_id] -= 1
+                            agent.target_exit_id = best_exit
+                            target_counts[best_exit] += 1
 
         # Movement
         occupied = np.zeros((self.height, self.width), dtype=int)
@@ -236,11 +289,15 @@ class SimulationEngine:
                     if occupied[ny, nx] == 0:
                         chosen_move = (nx, ny)
                         break
-                if not chosen_move:
-                    chosen_move = (best_moves[0][0], best_moves[0][1])
-                if chosen_move not in moves:
-                    moves[chosen_move] = []
-                moves[chosen_move].append(agent)
+                if chosen_move:
+                    if chosen_move not in moves:
+                        moves[chosen_move] = []
+                    moves[chosen_move].append(agent)
+                else:
+                    stay = (agent.x, agent.y)
+                    if stay not in moves:
+                        moves[stay] = []
+                    moves[stay].append(agent)
             else:
                 stay = (agent.x, agent.y)
                 if stay not in moves:
@@ -273,8 +330,58 @@ class SimulationEngine:
         self.detect_bottlenecks()
         self.update_predictions()   # predictive layer — runs after density is updated
 
+
         # Auto-escalate
         return self._auto_escalate()
+
+    def _find_best_gate(self, exclude_gate_id=None, source_x=None, source_y=None):
+        """
+        Find the exit gate with the lowest average density in its cells.
+        Excludes the congested gate.
+        Returns a dict: {gate_id, x, y, density_pct, label}
+        """
+        best = None
+        best_density = float('inf')
+
+        for gate_id, gate in self.gates.items():
+            if gate['type'] != 'exit':
+                continue
+            if not gate['cells']:
+                continue
+
+            # Skip the explicitly excluded gate
+            if gate_id == exclude_gate_id:
+                continue
+
+            # Average density across gate cells
+            total = 0.0
+            for gx, gy in gate['cells']:
+                if 0 <= gy < self.height and 0 <= gx < self.width:
+                    total += float(self.density_grid[gy, gx])
+            avg_density = total / len(gate['cells'])
+
+            if avg_density < best_density:
+                best_density = avg_density
+                
+                # Visual target: point to the part of the gate that is closest to the bottleneck
+                if source_x is not None and source_y is not None:
+                    closest_cell = min(gate['cells'], key=lambda c: math.dist((c[0], c[1]), (source_x, source_y)))
+                    cx, cy = closest_cell[0], closest_cell[1]
+                else:
+                    cx = sum(c[0] for c in gate['cells']) // len(gate['cells'])
+                    cy = sum(c[1] for c in gate['cells']) // len(gate['cells'])
+                
+                # Convert density to a readable percentage (0.6 = 100% critical)
+                density_pct = min(100, int((avg_density / 0.6) * 100))
+                best = {
+                    'gate_id': gate_id,
+                    'x': cx,
+                    'y': cy,
+                    'density_pct': density_pct,
+                    'label': gate_id.replace('_', ' ').upper()
+                }
+
+        return best
 
     def detect_bottlenecks(self):
         threshold = 0.6
@@ -286,19 +393,35 @@ class SimulationEngine:
             found = False
             for b in self.bottlenecks:
                 if math.dist((b['x'], b['y']), (cx, cy)) < 5:
-                    b['severity'] = max(b['severity'], severity)
+                    b['severity'] = severity
                     b['active'] = True
                     b['last_seen'] = self.tick_count
                     found = True
                     break
             if not found:
+                # Find which gate the crowd in this bottleneck is actually heading to
+                congested_gate_id = None
+                nearby_targets = []
+                for a in self.agents:
+                    if math.dist((a.x, a.y), (cx, cy)) < 15:  # Expanded radius
+                        nearby_targets.append(a.original_target)
+                
+                if nearby_targets:
+                    congested_gate_id = max(set(nearby_targets), key=nearby_targets.count)
+                elif self.agents:
+                    # Fallback to the most popular target exit in the whole simulation
+                    all_targets = [a.original_target for a in self.agents]
+                    congested_gate_id = max(set(all_targets), key=all_targets.count)
+                
+                best_gate = self._find_best_gate(exclude_gate_id=congested_gate_id, source_x=cx, source_y=cy)
                 self.bottlenecks.append({
                     'id': f"Z-{cx}-{cy}",
                     'x': cx, 'y': cy,
                     'severity': severity,
                     'active': True,
                     'first_seen': self.tick_count,
-                    'last_seen': self.tick_count
+                    'last_seen': self.tick_count,
+                    'suggested_route': best_gate
                 })
         for b in self.bottlenecks:
             if self.tick_count - b['last_seen'] > 10:
@@ -404,6 +527,20 @@ class SimulationEngine:
             conf_votes = [c[4] for c in group]
             confidence = max(set(conf_votes), key=conf_votes.count)
 
+            # Find which gate the crowd in this predicted bottleneck is actually heading to
+            congested_gate_id = None
+            nearby_targets = []
+            for a in self.agents:
+                if math.dist((a.x, a.y), (cx, cy)) < 15: # Expanded radius
+                    nearby_targets.append(a.original_target)
+            
+            if nearby_targets:
+                congested_gate_id = max(set(nearby_targets), key=nearby_targets.count)
+            elif self.agents:
+                all_targets = [a.original_target for a in self.agents]
+                congested_gate_id = max(set(all_targets), key=all_targets.count)
+                
+            best_gate = self._find_best_gate(exclude_gate_id=congested_gate_id, source_x=cx, source_y=cy)
             new_predictions.append({
                 'id':               f"P-{cx}-{cy}",
                 'x':                cx,
@@ -412,6 +549,7 @@ class SimulationEngine:
                 'ticks_until':      round(urgency, 1),
                 'confidence':       confidence,
                 'first_predicted':  self.tick_count,
+                'suggested_route':  best_gate
             })
 
         self.predicted_bottlenecks = new_predictions

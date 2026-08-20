@@ -96,9 +96,28 @@ function SimCanvas({ layout, state, CELL = 7, editorMode, onCellClick }) {
     // Gates
     for (const [, gate] of Object.entries(layout.gates || {})) {
       const isEntry = gate.type === 'entry';
-      ctx.fillStyle = isEntry ? '#22543d' : '#2a4365';
+      const isConcession = gate.type === 'concession';
+      ctx.fillStyle = isConcession ? '#805ad5' : (isEntry ? '#22543d' : '#2a4365');
       for (const [gx, gy] of gate.cells) {
         ctx.fillRect(gx*CELL, gy*CELL, CELL, CELL);
+      }
+      
+      // Draw text label near the gate
+      if (gate.cells.length > 0) {
+        const avgX = gate.cells.reduce((sum, c) => sum + c[0], 0) / gate.cells.length;
+        const avgY = gate.cells.reduce((sum, c) => sum + c[1], 0) / gate.cells.length;
+        
+        ctx.font = "bold 10px monospace";
+        const label = gate.type === 'exit' ? 'DESTINATION' : gate.type.toUpperCase();
+        const textWidth = ctx.measureText(label).width;
+        
+        // Background for legibility
+        ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+        ctx.fillRect(avgX*CELL - textWidth/2 - 4, avgY*CELL - 18, textWidth + 8, 16);
+        
+        // Text
+        ctx.fillStyle = isConcession ? '#805ad5' : (isEntry ? '#22543d' : '#2a4365');
+        ctx.fillText(label, avgX*CELL - textWidth/2, avgY*CELL - 6);
       }
     }
 
@@ -175,6 +194,76 @@ function SimCanvas({ layout, state, CELL = 7, editorMode, onCellClick }) {
       ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI*2); ctx.fill();
       ctx.shadowBlur = 0;
     }
+
+    // Suggested Reroute Paths (Visual Line)
+    const drawRoute = (b, color) => {
+      if (b.suggested_route) {
+        const sx = b.x * CELL + CELL / 2;
+        const sy = b.y * CELL + CELL / 2;
+        const ex = b.suggested_route.x * CELL + CELL / 2;
+        const ey = b.suggested_route.y * CELL + CELL / 2;
+        
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        // Animated dashes based on time
+        ctx.setLineDash([8, 8]);
+        ctx.lineDashOffset = -(Date.now() / 40) % 16;
+        ctx.stroke();
+        
+        // Arrow head
+        const angle = Math.atan2(ey - sy, ex - sx);
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex - 10 * Math.cos(angle - Math.PI / 6), ey - 10 * Math.sin(angle - Math.PI / 6));
+        ctx.lineTo(ex - 10 * Math.cos(angle + Math.PI / 6), ey - 10 * Math.sin(angle + Math.PI / 6));
+        ctx.fillStyle = color;
+        ctx.fill();
+        
+        // Label at the tip of the arrow
+        ctx.font = "bold 9px monospace";
+        let label = "ALTERNATE ROUTE";
+        if (b.suggested_route.label) {
+          label = `REDIRECT: ${b.suggested_route.label} (${b.suggested_route.density_pct}% full)`;
+        }
+        const textWidth = ctx.measureText(label).width;
+        ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+        ctx.fillRect(ex - textWidth/2 - 4, ey + 12, textWidth + 8, 14);
+        ctx.fillStyle = color;
+        ctx.fillText(label, ex - textWidth/2, ey + 22);
+        
+        ctx.restore();
+      }
+    };
+
+    // Only draw the reroute path for CONFIRMED bottlenecks to avoid visual clutter
+    for (const b of state.bottlenecks || []) drawRoute(b, 'rgba(229,62,62,0.9)');
+
+    // Text Labels for Bottlenecks
+    const drawTextLabel = (cx, cy, label, color) => {
+      ctx.font = "bold 9px monospace";
+      const textWidth = ctx.measureText(label).width;
+      ctx.fillStyle = "rgba(255, 255, 255, 0.9)";
+      ctx.fillRect(cx - textWidth/2 - 4, cy - 24, textWidth + 8, 14);
+      ctx.fillStyle = color;
+      ctx.fillText(label, cx - textWidth/2, cy - 14);
+    };
+
+    for (const p of state.predicted_bottlenecks || []) {
+      const hasConfirmed = (state.bottlenecks || []).some(
+        b => Math.abs(b.x - p.x) < 3 && Math.abs(b.y - p.y) < 3
+      );
+      if (hasConfirmed) continue;
+      drawTextLabel(p.x * CELL + CELL/2, p.y * CELL + CELL/2, 'PREDICTED RISK', '#d69e2e');
+    }
+
+    for (const b of state.bottlenecks || []) {
+      drawTextLabel(b.x * CELL + CELL/2, b.y * CELL + CELL/2, 'CRITICAL BOTTLENECK', '#e53e3e');
+    }
+
   }, [layout, state, CELL]);
 
   useEffect(() => { draw(); }, [draw]);
@@ -307,6 +396,9 @@ export default function App() {
     } else if (editorTool === 'exit') {
       await fetch(`${API}/api/grid/gate?x=${x}&y=${y}&gate_id=exit_custom&gate_type=exit`, { method: 'POST' });
       fetchLayout(activePreset);
+    } else if (editorTool === 'concession') {
+      await fetch(`${API}/api/grid/gate?x=${x}&y=${y}&gate_id=concession_custom&gate_type=concession`, { method: 'POST' });
+      fetchLayout(activePreset);
     } else if (editorTool === 'eraser') {
       await fetch(`${API}/api/grid/erase?x=${x}&y=${y}`, { method: 'POST' });
       fetchLayout(activePreset + '_custom').catch(() => fetchLayout(activePreset));
@@ -405,7 +497,7 @@ export default function App() {
               </label>
               <label className="field-label">Arrival Curve
                 <div className="curve-btns">
-                  {['slow','steady','surge','manual'].map(c => (
+                  {['slow','steady','surge','waves','manual'].map(c => (
                     <button key={c} className={`curve-btn ${arrivalCurve===c?'active':''}`} onClick={() => setArrivalCurve(c)}>
                       {c}
                     </button>
@@ -415,6 +507,7 @@ export default function App() {
                   {arrivalCurve==='slow'   && 'Agents trickle in over ~300 ticks'}
                   {arrivalCurve==='steady' && 'Agents arrive at a constant rate over ~150 ticks'}
                   {arrivalCurve==='surge'  && 'Massive burst over ~50 ticks — highest bottleneck risk'}
+                  {arrivalCurve==='waves'  && 'Multiple timed pulses — models event schedule batches'}
                   {arrivalCurve==='manual' && 'Use "Trigger Wave" to manually spawn batches'}
                 </div>
               </label>
@@ -530,7 +623,7 @@ export default function App() {
               </label>
               <label className="field-label">Arrival Curve
                 <div className="curve-btns">
-                  {['slow','steady','surge'].map(c => (
+                  {['slow','steady','surge','waves'].map(c => (
                     <button key={c} className={`curve-btn ${arrivalCurve===c?'active':''}`} onClick={() => setArrivalCurve(c)}>{c}</button>
                   ))}
                 </div>
@@ -668,6 +761,7 @@ export default function App() {
                   { id:'eraser',   label:'✕ Eraser',         sub:'Remove obstacle/gate' },
                   { id:'entry',    label:'▲ Entry Gate',      sub:'Agents spawn here' },
                   { id:'exit',     label:'▼ Exit Gate',       sub:'Agents path toward this' },
+                  { id:'concession', label:'★ Concession',    sub:'Food/merch point' },
                 ].map(t => (
                   <button key={t.id}
                     className={`tool-btn ${editorTool===t.id?'active':''}`}
@@ -703,6 +797,7 @@ export default function App() {
                 <span><span className="ldot" style={{background:'#94a3b8'}}/>Obstacle</span>
                 <span><span className="ldot" style={{background:'#22543d'}}/>Entry</span>
                 <span><span className="ldot" style={{background:'#2a4365'}}/>Exit</span>
+                <span><span className="ldot" style={{background:'#805ad5'}}/>Concession</span>
               </div>
             </div>
             <div className="viewport">
